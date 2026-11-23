@@ -3,7 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
-import { matches, mockMcp, type MockMcpOptions, type MockMcpServer } from "../dist/index.js";
+import { matches, mockMcp, MockMcpServer, type MockMcpOptions, type Step } from "../dist/index.js";
 import { loopbackDeliversLateWrites } from "./helpers.ts";
 
 // Streamable HTTP writes each reply after a pause, which some VPN and firewall drivers drop on loopback.
@@ -262,6 +262,54 @@ describe("scripts", () => {
     assert.equal(text(await client.callTool({ name: "t", arguments: {} })), "1");
     assert.equal(s.calls[0]?.index, 0);
   });
+
+  it("repeats hang steps before moving to the next step", async () => {
+    const s = await start({ tools: { t: [{ hang: true, repeat: 2 }, { returns: "recovered" }] } });
+    const client = await memoryClient(s);
+    for (let i = 0; i < 2; i++) {
+      const controller = new AbortController();
+      const pending = client.callTool({ name: "t", arguments: {} }, undefined, { signal: controller.signal });
+      await s.waitForCalls(i + 1);
+      controller.abort();
+      await assert.rejects(pending);
+      await waitFor(() => s.calls[i]?.outcome === "cancelled");
+    }
+    assert.equal(text(await client.callTool({ name: "t", arguments: {} })), "recovered");
+    assert.deepEqual(
+      s.calls.map((c) => c.outcome),
+      ["cancelled", "cancelled", "result"],
+    );
+  });
+
+  it("records protocol-error when a step function returns another function", async () => {
+    const s = await start({ tools: { bad: () => (() => ({ returns: "x" })) as never } });
+    const client = await memoryClient(s);
+    await assert.rejects(client.callTool({ name: "bad", arguments: {} }), /returned another function/);
+    assert.equal(s.calls[0]?.outcome, "protocol-error");
+    assert.notEqual(s.calls[0]?.endedAt, undefined);
+  });
+
+  it("records cancelled if an async step function resolves after cancellation", async () => {
+    let finishStep: (() => void) | undefined;
+    const s = await start({
+      tools: {
+        slow_fn: () =>
+          new Promise<Step>((resolve) => {
+            finishStep = () => resolve({ returns: "late" });
+          }),
+      },
+    });
+    const client = await memoryClient(s);
+    const controller = new AbortController();
+    const pending = client.callTool({ name: "slow_fn", arguments: {} }, undefined, { signal: controller.signal });
+    await s.waitForCalls(1);
+    controller.abort();
+    await assert.rejects(pending);
+    await waitFor(() => s.messages.some((m) => m.method === "notifications/cancelled"));
+    finishStep?.();
+    await waitFor(() => s.calls[0]?.outcome === "cancelled");
+    assert.notEqual(s.calls[0]?.endedAt, undefined);
+  });
 });
 
 describe("assertions", () => {
@@ -306,12 +354,34 @@ describe("assertions", () => {
     await assert.rejects(s.waitForCalls(5, { timeoutMs: 50 }), /Timed out after 50 ms waiting for 5 tool calls; got 1/);
   });
 
+  it("accepts assertCalledInOrder with no arguments even when no calls occurred", async () => {
+    const s = await start({ http: false });
+    assert.doesNotThrow(() => s.assertCalledInOrder());
+  });
+
+  it("rejects waitForCalls immediately when the server closes", async () => {
+    const s = await start({ http: false });
+    const waiting = s.waitForCalls(1, { timeoutMs: 30_000 });
+    await s.close();
+    await assert.rejects(waiting, /closed while waiting/);
+    await assert.rejects(s.waitForCalls(1, { timeoutMs: 30_000 }), /server is closed/);
+  });
+
   it("matches partially and deeply", () => {
     assert.ok(matches({ a: 1, b: { c: [1, { d: 2, e: 3 }] } }, { b: { c: [1, { d: 2 }] } }));
     assert.ok(!matches({ a: [1, 2] }, { a: [1] }));
     assert.ok(!matches({ a: 1 }, { b: undefined }));
     assert.ok(matches("hello", /ell/));
     assert.ok(!matches(5, /5/));
+    const globalRe = /bug/g;
+    assert.ok(matches("bug", globalRe));
+    assert.ok(matches("bug", globalRe));
+    assert.equal(globalRe.lastIndex, 0);
+    const stickyRe = /bug/y;
+    assert.ok(matches("bug", stickyRe));
+    assert.ok(matches("bug", stickyRe));
+    assert.equal(stickyRe.lastIndex, 0);
+    assert.ok(!matches({}, { toString: Object.prototype.toString }));
   });
 });
 
@@ -361,6 +431,12 @@ describe("transport", () => {
     await httpClient(s);
   });
 
+  it("normalizes a custom path without a leading slash", { skip: skipHttp }, async () => {
+    const s = await start({ path: "rpc" });
+    assert.match(s.url, /^http:\/\/127\.0\.0\.1:\d+\/rpc$/);
+    await httpClient(s);
+  });
+
   it("skips HTTP with http: false", async () => {
     const s = await start({ http: false, tools: { t: { returns: "ok" } } });
     assert.throws(() => s.url, /isn't running/);
@@ -376,6 +452,20 @@ describe("transport", () => {
     await s.close();
     await assert.rejects(pending);
     assert.equal(s.calls[0]?.outcome, "disconnected");
+  });
+
+  it("starts only one HTTP listener for concurrent listen() calls and closes it cleanly", async () => {
+    const tcpServers = () =>
+      process.getActiveResourcesInfo().filter((r) => r.toLowerCase() === "tcpserverwrap").length;
+    await waitFor(() => tcpServers() === 0);
+    const s = new MockMcpServer();
+    server = s;
+    await Promise.all([s.listen(), s.listen()]);
+    assert.match(s.url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+    assert.equal(tcpServers(), 1);
+    await s.close();
+    server = undefined;
+    await waitFor(() => tcpServers() === 0);
   });
 });
 

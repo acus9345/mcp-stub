@@ -40,10 +40,10 @@ export type Step =
       /** Answer with a JSON-RPC error instead of a result. A string becomes the message. */
       throws: string | ProtocolError;
     })
-  | {
+  | (Pick<StepTiming, "repeat"> & {
       /** Never answer. The call stays open until the client cancels it or the server closes. */
       hang: true;
-    }
+    })
   | (StepTiming & {
       /** Drop the connection mid-call. Over HTTP the session is gone too, so the client has to initialize again. */
       disconnect: true;

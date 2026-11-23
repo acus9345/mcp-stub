@@ -18,7 +18,10 @@ export async function loopbackDeliversLateWrites(): Promise<boolean> {
         clearTimeout(timer);
         done(got === "ab");
       });
-      c.on("error", () => done(false));
+      c.on("error", () => {
+        clearTimeout(timer);
+        done(false);
+      });
     });
   } finally {
     c.destroy();

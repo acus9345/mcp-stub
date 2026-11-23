@@ -3,7 +3,11 @@
  * so extra keys are fine. Arrays must match element by element. A RegExp tests a string.
  */
 export function matches(actual: unknown, expected: unknown): boolean {
-  if (expected instanceof RegExp) return typeof actual === "string" && expected.test(actual);
+  if (expected instanceof RegExp) {
+    if (typeof actual !== "string") return false;
+    const regex = expected.global || expected.sticky ? new RegExp(expected.source, expected.flags) : expected;
+    return regex.test(actual);
+  }
   if (Array.isArray(expected)) {
     return (
       Array.isArray(actual) &&
@@ -13,7 +17,7 @@ export function matches(actual: unknown, expected: unknown): boolean {
   }
   if (isPlainObject(expected)) {
     if (!isPlainObject(actual)) return false;
-    return Object.entries(expected).every(([key, value]) => key in actual && matches(actual[key], value));
+    return Object.entries(expected).every(([key, value]) => Object.hasOwn(actual, key) && matches(actual[key], value));
   }
   return Object.is(actual, expected);
 }

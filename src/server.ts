@@ -43,6 +43,7 @@ interface Waiter {
   count: number;
   tool: string | undefined;
   resolve: (calls: ToolCall[]) => void;
+  reject: (error: Error) => void;
 }
 
 interface RequestExtra {
@@ -69,36 +70,52 @@ export class MockMcpServer {
   readonly #waiting = new Set<() => void>();
   #waiters: Waiter[] = [];
   #http: HttpServer | undefined;
+  #listening: Promise<void> | undefined;
   #url: string | undefined;
   #closed = false;
 
   constructor(options: MockMcpOptions = {}) {
     this.#options = options;
-    this.#path = options.path ?? "/mcp";
+    const rawPath = options.path ?? "/mcp";
+    this.#path = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
     for (const [name, script] of Object.entries(options.tools ?? {})) this.#tools.set(name, toState(script));
   }
 
   /** Starts the HTTP server. {@link mockMcp} calls this for you. */
   async listen(): Promise<void> {
     if (this.#options.http === false || this.#http) return;
-    const http = createServer((req, res) => {
-      this.#handleHttp(req, res).catch((error: unknown) => {
-        if (!res.headersSent) sendRpcError(res, 500, ErrorCode.InternalError, String(error));
-        else res.end();
+    if (this.#listening) return this.#listening;
+    this.#assertOpen();
+    const start = (async () => {
+      const http = createServer((req, res) => {
+        this.#handleHttp(req, res).catch((error: unknown) => {
+          if (!res.headersSent) sendRpcError(res, 500, ErrorCode.InternalError, String(error));
+          else res.end();
+        });
       });
-    });
-    this.#http = http;
-    const host = this.#options.host ?? "127.0.0.1";
-    await new Promise<void>((resolve, reject) => {
-      http.once("error", reject);
-      http.listen(this.#options.port ?? 0, host, () => {
-        http.off("error", reject);
-        resolve();
+      const host = this.#options.host ?? "127.0.0.1";
+      await new Promise<void>((resolve, reject) => {
+        http.once("error", reject);
+        http.listen(this.#options.port ?? 0, host, () => {
+          http.off("error", reject);
+          resolve();
+        });
       });
-    });
-    const { port } = http.address() as AddressInfo;
-    const urlHost = host.includes(":") ? `[${host}]` : host;
-    this.#url = `http://${urlHost}:${port}${this.#path}`;
+      if (this.#closed) {
+        await closeHttp(http);
+        return;
+      }
+      this.#http = http;
+      const { port } = http.address() as AddressInfo;
+      const urlHost = host.includes(":") ? `[${host}]` : host;
+      this.#url = `http://${urlHost}:${port}${this.#path}`;
+    })();
+    this.#listening = start;
+    try {
+      await start;
+    } finally {
+      if (this.#listening === start) this.#listening = undefined;
+    }
   }
 
   /** The Streamable HTTP endpoint to point your agent at. */
@@ -164,6 +181,7 @@ export class MockMcpServer {
   waitForCalls(count: number, options: { tool?: string; timeoutMs?: number } = {}): Promise<ToolCall[]> {
     const current = this.#matchingCalls(options.tool);
     if (current.length >= count) return Promise.resolve(current);
+    if (this.#closed) return Promise.reject(new Error("The mock server is closed."));
     return new Promise((resolve, reject) => {
       const timeoutMs = options.timeoutMs ?? 5000;
       const waiter: Waiter = {
@@ -172,6 +190,10 @@ export class MockMcpServer {
         resolve: (calls) => {
           clearTimeout(timer);
           resolve(calls);
+        },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
         },
       };
       const timer = setTimeout(() => {
@@ -217,6 +239,7 @@ export class MockMcpServer {
 
   /** Throws unless these tools were called in this order. Other calls may come before, between and after. */
   assertCalledInOrder(...tools: string[]): void {
+    if (tools.length === 0) return;
     let next = 0;
     for (const call of this.#calls) {
       if (call.tool === tools[next]) next++;
@@ -234,14 +257,13 @@ export class MockMcpServer {
     this.#closed = true;
     for (const release of this.#waiting) release();
     this.#waiting.clear();
+    const closedError = new Error("The mock server was closed while waiting for calls.");
+    for (const waiter of this.#waiters.splice(0)) waiter.reject(closedError);
     await Promise.allSettled([...this.#connections].map((conn) => conn.server.close()));
+    const listening = this.#listening;
+    if (listening) await listening.catch(() => {});
     const http = this.#http;
-    if (http) {
-      await new Promise<void>((resolve) => {
-        http.close(() => resolve());
-        http.closeAllConnections();
-      });
-    }
+    if (http) await closeHttp(http);
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -291,7 +313,11 @@ export class MockMcpServer {
       },
     });
     conn = await this.#attach(transport, "http");
-    await transport.handleRequest(req, res, body);
+    try {
+      await transport.handleRequest(req, res, body);
+    } finally {
+      if (transport.sessionId === undefined) await conn.server.close();
+    }
   }
 
   async #attach(transport: Transport, kind: "http" | "memory"): Promise<Connection> {
@@ -377,21 +403,32 @@ export class MockMcpServer {
       finish("protocol-error");
       throw rpcError(ErrorCode.InternalError, error instanceof Error ? error.message : String(error));
     }
-    if (typeof step === "function") throw new TypeError(`The step function for "${name}" returned another function.`);
+    if (extra.signal.aborted || this.#closed) {
+      finish(extra.signal.aborted ? "cancelled" : "disconnected");
+      return {};
+    }
+    if (typeof step === "function") {
+      finish("protocol-error");
+      throw rpcError(ErrorCode.InternalError, `The step function for "${name}" returned another function.`);
+    }
+    if (typeof step !== "object" || step === null) {
+      finish("protocol-error");
+      throw rpcError(ErrorCode.InternalError, `The step function for "${name}" returned an invalid step.`);
+    }
 
-    if ("hang" in step) {
+    if ("hang" in step && step.hang) {
       await this.#wait(undefined, extra.signal);
       finish(extra.signal.aborted ? "cancelled" : "disconnected");
       return {};
     }
-    if (step.delayMs !== undefined && step.delayMs > 0) {
+    if ("delayMs" in step && step.delayMs !== undefined && step.delayMs > 0) {
       await this.#wait(step.delayMs, extra.signal);
       if (extra.signal.aborted || this.#closed) {
         finish(extra.signal.aborted ? "cancelled" : "disconnected");
         return {};
       }
     }
-    if ("disconnect" in step) {
+    if ("disconnect" in step && step.disconnect) {
       finish("disconnected");
       await conn.server.close();
       return {};
@@ -478,7 +515,7 @@ function takeStep(state: ToolState): Step {
   if (step === undefined) return { content: [] };
   if (state.cursor < steps.length - 1) {
     state.used++;
-    const repeat = typeof step === "function" || "hang" in step ? 1 : (step.repeat ?? 1);
+    const repeat = typeof step === "function" ? 1 : (step.repeat ?? 1);
     if (state.used >= repeat) {
       state.cursor++;
       state.used = 0;
@@ -505,6 +542,13 @@ async function readBody(req: IncomingMessage): Promise<string> {
 
 function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function closeHttp(http: HttpServer): Promise<void> {
+  return new Promise<void>((resolve) => {
+    http.close(() => resolve());
+    http.closeAllConnections();
+  });
 }
 
 function listCalls(calls: ToolCall[]): string {
