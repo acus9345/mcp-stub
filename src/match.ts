@@ -3,7 +3,11 @@
  * so extra keys are fine. Arrays must match element by element. A RegExp tests a string.
  */
 export function matches(actual: unknown, expected: unknown): boolean {
-  if (expected instanceof RegExp) return typeof actual === "string" && expected.test(actual);
+  if (expected instanceof RegExp) {
+    // A `g` or `y` RegExp continues from its last match, so the same one would miss the next call.
+    expected.lastIndex = 0;
+    return typeof actual === "string" && expected.test(actual);
+  }
   if (Array.isArray(expected)) {
     return (
       Array.isArray(actual) &&

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. This project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- `assertCalled(tool, { with })` counts every matching call when a RegExp has the `g` or `y` flag. It skipped every other one.
+- A step function that returns nothing gets a clear error, and the call's outcome is `protocol-error` instead of `pending` forever.
+- `waitForCalls` accepts `timeoutMs: Infinity`, which rejected after 1 ms, and rejects when the server closes instead of running into its timeout.
+
 ## [0.1.0] - 2026-10-28
 
 ### Added

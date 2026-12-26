@@ -198,6 +198,15 @@ describe("scripts", () => {
     assert.equal(text(missing), "no user 2");
   });
 
+  it("reports a step function that returns no step", async () => {
+    const s = await start({ http: false, tools: { empty: (() => undefined) as never, nested: (() => () => ({ returns: 1 })) as never } });
+    const client = await memoryClient(s);
+    await assert.rejects(client.callTool({ name: "empty", arguments: {} }), /step function for "empty" returned undefined/);
+    await assert.rejects(client.callTool({ name: "nested", arguments: {} }), /returned another function/);
+    assert.deepEqual(s.calls.map((c) => c.outcome), ["protocol-error", "protocol-error"]);
+    assert.ok(s.calls.every((c) => c.endedAt !== undefined));
+  });
+
   it("delays a result", async () => {
     const s = await start({ tools: { slow: { returns: "done", delayMs: 150 } } });
     const client = await memoryClient(s);
@@ -306,12 +315,27 @@ describe("assertions", () => {
     await assert.rejects(s.waitForCalls(5, { timeoutMs: 50 }), /Timed out after 50 ms waiting for 5 tool calls; got 1/);
   });
 
+  it("waits without a time limit, but not past close()", async () => {
+    const s = await start({ http: false, tools: { t: { returns: "ok" } } });
+    const client = await memoryClient(s);
+    const waiting = s.waitForCalls(1, { timeoutMs: Infinity });
+    const call = client.callTool({ name: "t", arguments: {} });
+    assert.equal((await waiting).length, 1);
+    await call;
+    const closed = assert.rejects(s.waitForCalls(2, { timeoutMs: Infinity }), /closed while waiting/);
+    await s.close();
+    await closed;
+  });
+
   it("matches partially and deeply", () => {
     assert.ok(matches({ a: 1, b: { c: [1, { d: 2, e: 3 }] } }, { b: { c: [1, { d: 2 }] } }));
     assert.ok(!matches({ a: [1, 2] }, { a: [1] }));
     assert.ok(!matches({ a: 1 }, { b: undefined }));
     assert.ok(matches("hello", /ell/));
     assert.ok(!matches(5, /5/));
+    const global = /bug/g;
+    assert.ok(matches("a bug", global));
+    assert.ok(matches("a bug", global), "a g flag doesn't make the second match fail");
   });
 });
 

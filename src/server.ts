@@ -24,6 +24,8 @@ import type {
   ToolScript,
 } from "./types.js";
 
+/** The longest delay a timer takes. Anything above, Infinity too, would fire at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 const STEP_KEYS = ["returns", "content", "result", "toolError", "throws", "hang", "disconnect", "delayMs"];
 
 interface ToolState {
@@ -43,6 +45,7 @@ interface Waiter {
   count: number;
   tool: string | undefined;
   resolve: (calls: ToolCall[]) => void;
+  reject: (error: Error) => void;
 }
 
 interface RequestExtra {
@@ -173,13 +176,17 @@ export class MockMcpServer {
           clearTimeout(timer);
           resolve(calls);
         },
+        reject: (error) => {
+          clearTimeout(timer);
+          reject(error);
+        },
       };
       const timer = setTimeout(() => {
         this.#waiters = this.#waiters.filter((w) => w !== waiter);
         const seen = this.#matchingCalls(options.tool).length;
         const what = options.tool === undefined ? "tool calls" : `calls to "${options.tool}"`;
         reject(new Error(`Timed out after ${timeoutMs} ms waiting for ${count} ${what}; got ${seen}.`));
-      }, timeoutMs);
+      }, Math.min(timeoutMs, MAX_TIMER_MS));
       this.#waiters.push(waiter);
     });
   }
@@ -234,6 +241,7 @@ export class MockMcpServer {
     this.#closed = true;
     for (const release of this.#waiting) release();
     this.#waiting.clear();
+    for (const waiter of this.#waiters.splice(0)) waiter.reject(new Error("The mock server was closed while waiting for tool calls."));
     await Promise.allSettled([...this.#connections].map((conn) => conn.server.close()));
     const http = this.#http;
     if (http) {
@@ -372,12 +380,17 @@ export class MockMcpServer {
     }
     let step = takeStep(state);
     try {
-      if (typeof step === "function") step = await step(call);
+      if (typeof step === "function") {
+        step = await step(call);
+        if (typeof step === "function") throw new TypeError(`The step function for "${name}" returned another function.`);
+        if (typeof step !== "object" || step === null) {
+          throw new TypeError(`The step function for "${name}" returned ${String(step)} instead of a step like { returns: "..." }.`);
+        }
+      }
     } catch (error) {
       finish("protocol-error");
       throw rpcError(ErrorCode.InternalError, error instanceof Error ? error.message : String(error));
     }
-    if (typeof step === "function") throw new TypeError(`The step function for "${name}" returned another function.`);
 
     if ("hang" in step) {
       await this.#wait(undefined, extra.signal);
@@ -431,7 +444,7 @@ export class MockMcpServer {
         this.#waiting.delete(done);
         resolve();
       };
-      const timer = ms === undefined ? undefined : setTimeout(done, ms);
+      const timer = ms === undefined ? undefined : setTimeout(done, Math.min(ms, MAX_TIMER_MS));
       signal.addEventListener("abort", done, { once: true });
       this.#waiting.add(done);
     });
