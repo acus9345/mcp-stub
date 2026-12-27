@@ -303,7 +303,7 @@ export class MockMcpServer {
   }
 
   async #attach(transport: Transport, kind: "http" | "memory"): Promise<Connection> {
-    const server = new Server(this.#options.serverInfo ?? { name: "mcp-stub", version: "0.1.0" }, {
+    const server = new Server(this.#options.serverInfo ?? { name: "mcp-stub", version: "0.1.1" }, {
       capabilities: { tools: { listChanged: true } },
       ...(this.#options.instructions === undefined ? {} : { instructions: this.#options.instructions }),
     });

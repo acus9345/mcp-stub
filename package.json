@@ -1,6 +1,6 @@
 {
   "name": "mcp-stub",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Scripted mock MCP server for testing AI agents: per-call responses, injected errors, timeouts and dropped connections, and assertions on which tools the agent called.",
   "keywords": [
     "mcp",

@@ -168,7 +168,7 @@ server.reset();                                       // clear the record and re
 | `host` | `"127.0.0.1"` | Host to listen on. |
 | `path` | `"/mcp"` | Path of the MCP endpoint. |
 | `http` | `true` | Set to `false` to connect in memory only. |
-| `serverInfo` | `{ name: "mcp-stub", version: "0.1.0" }` | Name and version sent on initialize. |
+| `serverInfo` | `{ name: "mcp-stub", version: "0.1.1" }` | Name and version sent on initialize. |
 | `instructions` | none | Server instructions sent on initialize. |
 
 ### `MockMcpServer`
